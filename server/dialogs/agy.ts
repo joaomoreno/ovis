@@ -481,46 +481,82 @@ export function parseAgyApproval(screen: string): ParsedPrompt | null {
  * `Thinking... (Enter/Esc to cancel)` while streaming.
  */
 export const AGY_BTW_HINT_RE = /\besc\s+to\s+dismiss\b|\benter\/esc\s+to\s+cancel\b/i;
-const AGY_BTW_HEADER_RE = /\/btw\b/i;
+const AGY_BTW_UNBOXED_HEADER_RE = /^\/btw\b/i;
 const AGY_BTW_BOX_TOP_RE = /^[╭┌]─.*\/btw\b.*[╮┐]$/i;
 const AGY_BTW_BOX_BOT_RE = /^[╰└]─+[╯┘]$/;
 const AGY_BTW_EXPAND_RE = /\btab\s+to\s+expand\b/i;
 const AGY_BTW_COLLAPSE_RE = /\btab\s+to\s+collapse\b/i;
 const AGY_BTW_NAV_RE = /←\/→/;
 const AGY_BTW_PROMPT_TAIL_RE = /^(?:─{4,}|>\s*|\?\s+for\s+shortcuts\b|esc\s+to\s+cancel\b)/i;
+const AGY_BTW_FENCE_RE = /^(`{3,}|~{3,})/;
 
+/**
+ * Strip the outer `│` box edges (and a single padding space inside the left edge) while keeping
+ * internal indentation intact for fenced code blocks.
+ */
 function stripBoxRow(line: string): string {
-  const trimmed = cleanLine(line);
+  const trimmed = line.trim();
   if (trimmed.startsWith("│") && trimmed.endsWith("│") && trimmed.length >= 2) {
-    return trimmed.slice(1, -1).trim();
+    let inner = trimmed.slice(1, -1).trimEnd();
+    if (inner.startsWith(" ")) inner = inner.slice(1);
+    return inner;
   }
-  return trimmed;
+  return line.trimEnd();
 }
 
 function unwrapBtwParagraphs(rows: readonly string[]): string {
-  const paragraphs: string[] = [];
+  const blocks: string[] = [];
   let current: string[] = [];
-  const flush = () => {
+  let fence: { char: string; length: number } | null = null;
+  let fencedLines: string[] = [];
+
+  const flushProse = () => {
     if (current.length > 0) {
-      paragraphs.push(current.join(" "));
+      blocks.push(current.join(" "));
       current = [];
     }
   };
+  const flushFence = () => {
+    if (fencedLines.length > 0) {
+      blocks.push(fencedLines.join("\n"));
+      fencedLines = [];
+    }
+  };
+
   for (const raw of rows) {
-    const line = raw.trim();
-    if (line === "") {
-      flush();
+    const trimmed = raw.trim();
+    if (fence !== null) {
+      fencedLines.push(raw);
+      const closeMatch = trimmed.match(AGY_BTW_FENCE_RE);
+      if (closeMatch && closeMatch[1]![0] === fence.char && closeMatch[1]!.length >= fence.length && trimmed === closeMatch[1]) {
+        flushFence();
+        fence = null;
+      }
       continue;
     }
-    if (/^(?:[-*+]\s|\d+[.)]\s|```|Called\s+\d+\s+tool)/i.test(line)) {
-      flush();
-      paragraphs.push(line);
+
+    const openMatch = trimmed.match(AGY_BTW_FENCE_RE);
+    if (openMatch) {
+      flushProse();
+      fence = { char: openMatch[1]![0]!, length: openMatch[1]!.length };
+      fencedLines.push(trimmed);
       continue;
     }
-    current.push(line);
+
+    if (trimmed === "") {
+      flushProse();
+      continue;
+    }
+    if (/^(?:[-*+]\s|\d+[.)]\s|Called\s+\d+\s+tool)/i.test(trimmed)) {
+      flushProse();
+      blocks.push(trimmed);
+      continue;
+    }
+    current.push(trimmed);
   }
-  flush();
-  return paragraphs.join("\n\n");
+  flushProse();
+  flushFence();
+  return blocks.join("\n\n");
 }
 
 function agyBtwTailIsLive(lines: readonly string[], afterIndex: number): boolean {
@@ -538,7 +574,7 @@ export function parseAgyBtw(screen: string): ParsedPrompt | null {
   // Locate the closing border (if boxed) right at or after the hint line
   let endIndex = hintIndex;
   for (let i = hintIndex + 1; i < Math.min(lines.length, hintIndex + 4); i++) {
-    const trimmed = cleanLine(lines[i]!);
+    const trimmed = lines[i]!.trim();
     if (trimmed === "") continue;
     if (AGY_BTW_BOX_BOT_RE.test(trimmed)) {
       endIndex = i;
@@ -548,15 +584,15 @@ export function parseAgyBtw(screen: string): ParsedPrompt | null {
   }
   if (!agyBtwTailIsLive(lines, endIndex + 1)) return null;
 
-  // Walk upward to find the `/btw` card top border or header
+  // Walk upward to find the `/btw` card top border or unboxed header (never match a `│`-boxed answer row)
   let headerIndex = -1;
   for (let i = hintIndex - 1; i >= Math.max(0, hintIndex - 80); i--) {
-    const trimmed = cleanLine(lines[i]!);
-    if (AGY_BTW_BOX_TOP_RE.test(trimmed)) {
+    const raw = lines[i]!.trim();
+    if (AGY_BTW_BOX_TOP_RE.test(raw)) {
       headerIndex = i;
       break;
     }
-    if (AGY_BTW_HEADER_RE.test(trimmed) && !trimmed.startsWith("│")) {
+    if (!raw.startsWith("│") && AGY_BTW_UNBOXED_HEADER_RE.test(raw)) {
       headerIndex = i;
       break;
     }
@@ -564,21 +600,23 @@ export function parseAgyBtw(screen: string): ParsedPrompt | null {
   if (headerIndex < 0) return null;
 
   const headerText = cleanLine(lines[headerIndex]!);
-  const countMatch = headerText.match(/\((\d+\/\d+)\)/);
-  const title = countMatch ? `Side question (${countMatch[1]!})` : "Side question";
+  const countMatch = headerText.match(/\((\d+)\/(\d+)\)/);
+  const position = countMatch ? Number(countMatch[1]) : null;
+  const total = countMatch ? Number(countMatch[2]) : null;
+  const title = countMatch ? `Side question (${countMatch[1]!}/${countMatch[2]!})` : "Side question";
 
   const innerLines = lines.slice(headerIndex + 1, hintIndex).map(stripBoxRow);
-  const hintLine = stripBoxRow(lines[hintIndex]!);
+  const hintLine = cleanLine(lines[hintIndex]!);
   const loading = /\benter\/esc\s+to\s+cancel\b/i.test(hintLine);
 
   // Drop leading/trailing blank rows
-  while (innerLines.length > 0 && innerLines[0] === "") innerLines.shift();
-  while (innerLines.length > 0 && innerLines[innerLines.length - 1] === "") innerLines.pop();
+  while (innerLines.length > 0 && innerLines[0]!.trim() === "") innerLines.shift();
+  while (innerLines.length > 0 && innerLines[innerLines.length - 1]!.trim() === "") innerLines.pop();
 
   let question = "";
-  if (innerLines.length > 0 && /^Q:\s*/i.test(innerLines[0]!)) {
-    question = innerLines.shift()!.replace(/^Q:\s*/i, "").trim();
-    while (innerLines.length > 0 && innerLines[0] === "") innerLines.shift();
+  if (innerLines.length > 0 && /^Q:\s*/i.test(innerLines[0]!.trim())) {
+    question = innerLines.shift()!.trim().replace(/^Q:\s*/i, "").trim();
+    while (innerLines.length > 0 && innerLines[0]!.trim() === "") innerLines.shift();
   }
 
   const bodyText = loading
@@ -600,7 +638,8 @@ export function parseAgyBtw(screen: string): ParsedPrompt | null {
     optionSteps.push(keySteps([KEY.tab]));
   }
 
-  const hasNav = AGY_BTW_NAV_RE.test(hintLine);
+  const hasNav = AGY_BTW_NAV_RE.test(hintLine) && position !== null && total !== null && total >= 2 && position >= 1 && position <= total;
+  const navIndex = hasNav ? position - 1 : 0;
 
   return finishPrompt("agy", {
     kind: "question",
@@ -611,7 +650,7 @@ export function parseAgyBtw(screen: string): ParsedPrompt | null {
     options,
     multi_select: false,
     custom_option_index: null,
-    ...(hasNav ? { can_step_back: true, can_step_next: true } : {}),
+    ...(hasNav ? { can_step_back: navIndex > 0, can_step_next: navIndex < total - 1 } : {}),
   }, {
     responder: "agy-btw",
     menuLabels: options.map((opt) => opt.label),
@@ -622,9 +661,9 @@ export function parseAgyBtw(screen: string): ParsedPrompt | null {
     optionSteps,
     ...(hasNav ? {
       nativeSteps: {
-        identity: `${headerText}:${question}`,
-        index: 0,
-        count: 2,
+        identity: "agy-btw",
+        index: navIndex,
+        count: total,
         next: KEY.right,
         previous: KEY.left,
       },

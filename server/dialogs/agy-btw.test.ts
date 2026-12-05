@@ -57,10 +57,10 @@ describe("parseAgyBtw", () => {
     expect(parsed?.optionSteps).toEqual([[{ keys: [KEY.escape] }]]);
   });
 
-  it("supports history count and ←/→ navigation hints", () => {
-    const screen = [
-      "  ╭─ /btw (1/2) ─────────────────────────────────╮",
-      "  │ Q: what port does the relay use?             │",
+  it("supports history count and ←/→ navigation hints with accurate bounds and stable identity", () => {
+    const cardAt = (pos: string, question: string) => [
+      `  ╭─ /btw (${pos}) ─────────────────────────────────╮`,
+      `  │ Q: ${question.padEnd(42)}│`,
       "  │                                              │",
       "  │ Port 8787 by default.                        │",
       "  │                                              │",
@@ -68,12 +68,66 @@ describe("parseAgyBtw", () => {
       "  ╰──────────────────────────────────────────────╯",
     ].join("\n");
 
+    const first = parseAgyBtw(cardAt("1/3", "what port does the relay use?"));
+    expect(first?.title).toBe("Side question (1/3)");
+    expect(first?.can_step_back).toBe(false);
+    expect(first?.can_step_next).toBe(true);
+    expect(first?.nativeSteps).toMatchObject({ identity: "agy-btw", index: 0, count: 3 });
+    expect(first?.options.map((o) => o.label)).toEqual(["Dismiss", "Collapse"]);
+
+    const middle = parseAgyBtw(cardAt("2/3", "which env var overrides it?"));
+    expect(middle?.can_step_back).toBe(true);
+    expect(middle?.can_step_next).toBe(true);
+    expect(middle?.nativeSteps).toMatchObject({ identity: "agy-btw", index: 1, count: 3 });
+
+    const last = parseAgyBtw(cardAt("3/3", "is TLS enabled?"));
+    expect(last?.can_step_back).toBe(true);
+    expect(last?.can_step_next).toBe(false);
+    expect(last?.nativeSteps).toMatchObject({ identity: "agy-btw", index: 2, count: 3 });
+  });
+
+  it("preserves line breaks and indentation inside fenced code blocks while unwrapping prose", () => {
+    const screen = [
+      "  ╭─ /btw · Side question ───────────────────────────╮",
+      "  │ Q: show a tiny python example                    │",
+      "  │                                                  │",
+      "  │ Here is a short function that adds one and       │",
+      "  │ returns it:                                      │",
+      "  │                                                  │",
+      "  │ ```python                                        │",
+      "  │ def total():                                     │",
+      "  │     value = 1                                    │",
+      "  │     return value                                 │",
+      "  │ ```                                              │",
+      "  │                                                  │",
+      "  │ Esc to dismiss                                   │",
+      "  ╰──────────────────────────────────────────────────╯",
+    ].join("\n");
+
     const parsed = parseAgyBtw(screen);
     expect(parsed).not.toBeNull();
-    expect(parsed?.title).toBe("Side question (1/2)");
-    expect(parsed?.can_step_back).toBe(true);
-    expect(parsed?.can_step_next).toBe(true);
-    expect(parsed?.options.map((o) => o.label)).toEqual(["Dismiss", "Collapse"]);
+    expect(parsed?.question).toBe("show a tiny python example");
+    expect(parsed?.body).toBe(
+      "Here is a short function that adds one and returns it:\n\n```python\ndef total():\n    value = 1\n    return value\n```",
+    );
+  });
+
+  it("does not mistake a boxed answer line mentioning /btw for the card header", () => {
+    const screen = [
+      "  ╭─ /btw · Side question ───────────────────────────╮",
+      "  │ Q: how do I refresh this answer?                 │",
+      "  │                                                  │",
+      "  │ Answers stay cached while the card is open.      │",
+      "  │ Run /btw again to refresh.                       │",
+      "  │                                                  │",
+      "  │ Esc to dismiss                                   │",
+      "  ╰──────────────────────────────────────────────────╯",
+    ].join("\n");
+
+    const parsed = parseAgyBtw(screen);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.question).toBe("how do I refresh this answer?");
+    expect(parsed?.body).toBe("Answers stay cached while the card is open. Run /btw again to refresh.");
   });
 
   it("ignores a stale /btw card above a shell prompt", () => {
